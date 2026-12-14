@@ -1,0 +1,30 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Workspace vaults keyed by Google UID or Workspace Sync Key
+    match /dct_workspaces/{workspaceId} {
+      allow read, write: if workspaceId.size() >= 4
+        && workspaceId.size() <= 120
+        && (
+          request.auth != null
+          || workspaceId.matches('^(DCT|GOOGLE)_[A-Za-z0-9_@.-]+$')
+        );
+
+      match /trades/{tradeId} {
+        allow read, write: if workspaceId.size() >= 4
+          && (
+            request.auth != null
+            || workspaceId.matches('^(DCT|GOOGLE)_[A-Za-z0-9_@.-]+$')
+          );
+      }
+
+      match /daily_reviews/{reviewDate} {
+        allow read, write: if workspaceId.size() >= 4
+          && (
+            request.auth != null
+            || workspaceId.matches('^(DCT|GOOGLE)_[A-Za-z0-9_@.-]+$')
+          );
+      }
+    }
+  }
+}
