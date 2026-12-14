@@ -1,30 +1,260 @@
-rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    // Workspace vaults keyed by Google UID or Workspace Sync Key
-    match /dct_workspaces/{workspaceId} {
-      allow read, write: if workspaceId.size() >= 4
-        && workspaceId.size() <= 120
-        && (
-          request.auth != null
-          || workspaceId.matches('^(DCT|GOOGLE)_[A-Za-z0-9_@.-]+$')
-        );
+"""
+D Capital Traders — Cloud Firestore & Firebase Realtime Database Service
+Connects seamlessly to:
+- Firebase Realtime Database: https://dct-journal-vip3-default-rtdb.firebaseio.com
+- Cloud Firestore (via Firebase Admin SDK when FIREBASE_SERVICE_ACCOUNT_JSON is provided)
+- Google Identity OAuth 2.0 Client ID: 1025371532226-oi71bguqi7atio3jrd7pshdudc1thldo.apps.googleusercontent.com
+"""
 
-      match /trades/{tradeId} {
-        allow read, write: if workspaceId.size() >= 4
-          && (
-            request.auth != null
-            || workspaceId.matches('^(DCT|GOOGLE)_[A-Za-z0-9_@.-]+$')
-          );
-      }
+from __future__ import annotations
 
-      match /daily_reviews/{reviewDate} {
-        allow read, write: if workspaceId.size() >= 4
-          && (
-            request.auth != null
-            || workspaceId.matches('^(DCT|GOOGLE)_[A-Za-z0-9_@.-]+$')
-          );
-      }
+import base64
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+from urllib.parse import urlparse
+
+FIREBASE_RTDB_URL = os.getenv(
+    "FIREBASE_RTDB_URL",
+    "https://dct-journal-vip3-default-rtdb.firebaseio.com",
+).strip().rstrip("/")
+
+_resolved_rtdb_base_url = FIREBASE_RTDB_URL
+    "1025371532226-oi71bguqi7atio3jrd7pshdudc1thldo.apps.googleusercontent.com",
+).strip()
+
+# Optional Firebase Admin SDK initialization (for Cloud Firestore + Admin RTDB)
+_firebase_admin_ready = False
+_firestore_client = None
+
+try:
+    import firebase_admin  # type: ignore
+    from firebase_admin import credentials, firestore  # type: ignore
+
+    sa_raw = os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
+    if sa_raw:
+        if not firebase_admin._apps:
+            if sa_raw.startswith("{"):
+                cred = credentials.Certificate(json.loads(sa_raw))
+            else:
+                cred = credentials.Certificate(sa_raw)
+            firebase_admin.initialize_app(cred, {"databaseURL": FIREBASE_RTDB_URL})
+        _firestore_client = firestore.client()
+        _firebase_admin_ready = True
+except Exception:
+    _firebase_admin_ready = False
+    _firestore_client = None
+
+try:
+    from google.auth.transport import requests as google_requests  # type: ignore
+    from google.oauth2 import id_token as google_id_token  # type: ignore
+except ImportError:
+    google_requests = None
+    google_id_token = None
+
+
+def sanitize_workspace_key(key: str) -> str:
+    """Normalize workspace key into a safe Firebase path segment."""
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", (key or "DCT-PRO-MASTER-VAULT").strip())
+    return cleaned[:96] or "DCT-PRO-MASTER-VAULT"
+
+
+class _PreserveMethodRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Preserve HTTP method (PUT/PATCH/DELETE/GET) across Firebase 307/308 regional redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        global _resolved_rtdb_base_url
+        parsed = urlparse(newurl)
+        if parsed.scheme and parsed.netloc:
+            _resolved_rtdb_base_url = f"{parsed.scheme}://{parsed.netloc}"
+        return urllib.request.Request(
+            newurl,
+            data=req.data,
+            headers=dict(req.header_items()),
+            method=req.get_method(),
+        )
+
+
+_rtdb_opener = urllib.request.build_opener(_PreserveMethodRedirectHandler)
+
+
+def _rtdb_request(path: str, method: str = "GET", payload: Optional[Dict[str, Any]] = None) -> Any:
+    """Execute HTTPS REST request against Firebase Realtime Database with redirect & error handling."""
+    db_secret = os.getenv("FIREBASE_DB_SECRET", "").strip()
+    suffix = f".json?auth={db_secret}" if db_secret else ".json"
+    clean_path = path.lstrip("/")
+    url = f"{_resolved_rtdb_base_url}/{clean_path}{suffix}" if clean_path else f"{_resolved_rtdb_base_url}/{suffix}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method=method,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "DCT-Journal-Backend/2.2",
+        },
+    )
+    try:
+        with _rtdb_opener.open(req, timeout=12) as resp:
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw) if raw else None
+    except urllib.error.HTTPError as http_err:
+        err_body = ""
+        try:
+            err_body = http_err.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_body = str(http_err)
+        raise RuntimeError(f"HTTP {http_err.code}: {err_body}") from http_err
+
+
+def check_rtdb_connection() -> Dict[str, Any]:
+    """Diagnostic check for Firebase Realtime Database reachability and rules."""
+    try:
+        _rtdb_request("health", method="GET")
+        return {
+            "connected": True,
+            "rtdb_url": _resolved_rtdb_base_url,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "connected": False,
+            "rtdb_url": _resolved_rtdb_base_url,
+            "error": str(exc),
+        }
+
+
+def push_workspace_to_cloud(workspace_key: str, state: Dict[str, Any]) -> Dict[str, Any]:
+    """Save workspace state to Firebase Realtime Database and Cloud Firestore."""
+    safe_key = sanitize_workspace_key(workspace_key)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    # Ensure state always contains a non-empty scalar key so Firebase RTDB never strips it
+    non_empty_state = {**(state or {}), "_syncedAt": now_iso}
+    envelope = {
+        "workspaceKey": safe_key,
+        "updatedAt": now_iso,
+        "state": non_empty_state,
     }
-  }
-}
+
+    rtdb_ok = False
+    firestore_ok = False
+    errors: list[str] = []
+
+    # 1. Push to Firebase Realtime Database
+    try:
+        _rtdb_request(f"workspaces/{safe_key}", method="PUT", payload=envelope)
+        rtdb_ok = True
+    except Exception as exc:
+        errors.append(f"RTDB: {exc}")
+
+    # 2. Push to Cloud Firestore (if Firebase Admin credentials configured)
+    if _firebase_admin_ready and _firestore_client is not None:
+        try:
+            doc_ref = _firestore_client.collection("dct_workspaces").document(safe_key)
+            doc_ref.set(envelope, merge=True)
+            firestore_ok = True
+        except Exception as exc:
+            errors.append(f"Firestore: {exc}")
+
+    return {
+        "status": "synced" if (rtdb_ok or firestore_ok) else "error",
+        "workspace_key": safe_key,
+        "updated_at": now_iso,
+        "rtdb_url": _resolved_rtdb_base_url,
+        "rtdb_synced": rtdb_ok,
+        "firestore_synced": firestore_ok,
+        "errors": errors,
+    }
+
+
+def pull_workspace_from_cloud(workspace_key: str) -> Dict[str, Any]:
+    """Retrieve workspace state from Cloud Firestore or Firebase Realtime Database."""
+    safe_key = sanitize_workspace_key(workspace_key)
+
+    # 1. Try Cloud Firestore first if active
+    if _firebase_admin_ready and _firestore_client is not None:
+        try:
+            snap = _firestore_client.collection("dct_workspaces").document(safe_key).get()
+            if snap.exists:
+                data = snap.to_dict() or {}
+                if "state" in data:
+                    return {
+                        "found": True,
+                        "source": "firestore",
+                        "workspace_key": safe_key,
+                        "updated_at": data.get("updatedAt"),
+                        "state": data["state"],
+                    }
+        except Exception:
+            pass
+
+    # 2. Fallback / Primary Firebase Realtime Database REST lookup
+    try:
+        data = _rtdb_request(f"workspaces/{safe_key}", method="GET")
+        if isinstance(data, dict) and "state" in data:
+            return {
+                "found": True,
+                "source": "realtime_database",
+                "workspace_key": safe_key,
+                "updated_at": data.get("updatedAt"),
+                "state": data["state"],
+            }
+    except Exception:
+        pass
+
+    return {"found": False, "workspace_key": safe_key}
+
+
+def verify_google_id_token(credential: str) -> Optional[Dict[str, Any]]:
+    """Verify Google Sign-In JWT credential for the configured OAuth Client ID."""
+    token = (credential or "").strip()
+    if not token:
+        return None
+
+    # Official google-auth cryptographic verification if installed
+    if google_id_token is not None and google_requests is not None:
+        try:
+            idinfo = google_id_token.verify_oauth2_token(
+                token,
+                google_requests.Request(),
+                GOOGLE_CLIENT_ID,
+            )
+            email = str(idinfo.get("email") or "")
+            sub = str(idinfo.get("sub") or "")
+            ws_key = sanitize_workspace_key(f"GOOGLE_{sub or email}")
+            return {
+                "sub": sub,
+                "email": email,
+                "name": str(idinfo.get("name") or email.split("@")[0]),
+                "picture": str(idinfo.get("picture") or ""),
+                "workspace_key": ws_key,
+            }
+        except Exception:
+            return None
+
+    # Lightweight structural JWT fallback when running without google-auth package
+    try:
+        parts = token.split(".")
+        if len(parts) != 3:
+            return None
+        padded = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("utf-8")).decode("utf-8"))
+        if payload.get("aud") != GOOGLE_CLIENT_ID:
+            return None
+        email = str(payload.get("email") or "")
+        sub = str(payload.get("sub") or "")
+        ws_key = sanitize_workspace_key(f"GOOGLE_{sub or email}")
+        return {
+            "sub": sub,
+            "email": email,
+            "name": str(payload.get("name") or email.split("@")[0]),
+            "picture": str(payload.get("picture") or ""),
+            "workspace_key": ws_key,
+        }
+    except Exception:
+        return None
